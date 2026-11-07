@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: bid-service
+  namespace: bidflow
+  # O ServiceMonitor procura esta etiqueta, e a porta pelo nome (k8s/monitoring/servicemonitor-bidflow.yaml)
+  labels:
+    app: bid-service
+    bidflow.io/metrics: "true"
+spec:
+  selector:
+    app: bid-service
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

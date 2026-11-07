@@ -1,0 +1,119 @@
+server:
+  port: 8080
+
+spring:
+  # A outbox e a recuperação de lances rodam em threads separadas: uma espera de rede em uma não atrasa a outra
+  task:
+    scheduling:
+      pool:
+        size: 2
+
+  application:
+    name: bid-service
+
+  config:
+    import: optional:configserver:${CONFIG_SERVER_URL:http://config-server:8888}
+
+  datasource:
+    url: jdbc:postgresql://${BIDFLOW_DB_HOST:postgres}:${BIDFLOW_DB_PORT:5432}/${BIDFLOW_DB_NAME:bid}
+    username: ${BIDFLOW_DB_USER:bid}
+    password: ${BIDFLOW_DB_PASSWORD:bid-password}
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+
+  data:
+    redis:
+      host: ${REDIS_HOST:redis}
+      # Sem ${REDIS_PORT}: por existir um Service "redis", o Kubernetes cria essa variável em cada pod, com "tcp://IP:6379"
+      port: 6379
+      # Curto de propósito: sem o Redis, o lance segue sem o limite, e ninguém pode esperar muito por isso
+      connect-timeout: 500ms
+      timeout: 500ms
+      repositories:
+        enabled: false
+
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:kafka-cluster-kafka-bootstrap.kafka.svc:9092}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      properties:
+        enable.idempotence: true
+        max.in.flight.requests.per.connection: 5
+        spring.json.add.type.headers: false
+
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: ${KEYCLOAK_ISSUER_URI:http://keycloak.local/realms/bidflow}
+          jwk-set-uri: ${KEYCLOAK_JWK_SET_URI:http://keycloak:8080/realms/bidflow/protocol/openid-connect/certs}
+      # Identidade do próprio bid-service, para as rotas internas do auction-service
+      client:
+        provider:
+          keycloak:
+            token-uri: ${KEYCLOAK_TOKEN_URI:http://keycloak:8080/realms/bidflow/protocol/openid-connect/token}
+        registration:
+          bid-service:
+            provider: keycloak
+            authorization-grant-type: client_credentials
+            client-id: bid-service
+            # Sem valor padrão: sem o segredo, o serviço nem inicia
+            client-secret: ${BID_SERVICE_CLIENT_SECRET}
+
+bidflow:
+  bid:
+    rate-limit:
+      max-requests: 30
+      window-seconds: 60
+    recovery-interval-ms: 5000
+  kafka:
+    topics:
+      bid-events: bidflow.bid.events
+  auction-service:
+    base-url: ${AUCTION_SERVICE_URL:http://auction-service:8080}
+  http:
+    connect-timeout: 1s
+    read-timeout: 2s
+  outbox:
+    poll-interval-ms: 2000
+    send-timeout-ms: 10000
+
+management:
+  endpoint:
+    health:
+      # Cria /actuator/health/liveness e /actuator/health/readiness
+      probes:
+        enabled: true
+      group:
+        # Sem o banco, o pod não recebe requisições. A liveness não olha o banco, porque reiniciar o pod não o traz de volta.
+        readiness:
+          include: readinessState,db
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  metrics:
+    tags:
+      application: ${spring.application.name}
+  tracing:
+    sampling:
+      probability: 1.0
+  health:
+    mail:
+      enabled: false
+    # O serviço funciona sem o Redis. Se ele contasse aqui, uma queda do Redis faria o Kubernetes reiniciar todos os pods.
+    redis:
+      enabled: false
+
+logging:
+  pattern:
+    level: "%5p [${spring.application.name:},%X{correlationId:-}]"

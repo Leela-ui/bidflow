@@ -1,0 +1,81 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: payment-service
+
+  config:
+    import: optional:configserver:${CONFIG_SERVER_URL:http://config-server:8888}
+
+  datasource:
+    url: jdbc:postgresql://${BIDFLOW_DB_HOST:postgres}:${BIDFLOW_DB_PORT:5432}/${BIDFLOW_DB_NAME:payment}
+    username: ${BIDFLOW_DB_USER:payment}
+    password: ${BIDFLOW_DB_PASSWORD:payment-password}
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:kafka-cluster-kafka-bootstrap.kafka.svc:9092}
+    consumer:
+      group-id: payment-service
+      auto-offset-reset: earliest
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      properties:
+        enable.idempotence: true
+        max.in.flight.requests.per.connection: 5
+
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: ${KEYCLOAK_ISSUER_URI:http://keycloak.local/realms/bidflow}
+          jwk-set-uri: ${KEYCLOAK_JWK_SET_URI:http://keycloak:8080/realms/bidflow/protocol/openid-connect/certs}
+
+bidflow:
+  kafka:
+    topics:
+      auction-events: bidflow.auction.events
+      payment-events: bidflow.payment.events
+    listener:
+      retry-interval-ms: 1000
+      max-retries: 5
+    dlt:
+      suffix: .DLT
+  outbox:
+    poll-interval-ms: 2000
+    send-timeout-ms: 10000
+  payment:
+    stub:
+      simulate-failures: false
+
+management:
+  endpoint:
+    health:
+      # Cria /actuator/health/liveness e /actuator/health/readiness
+      probes:
+        enabled: true
+      group:
+        # Sem o banco, o pod não recebe requisições. A liveness não olha o banco, porque reiniciar o pod não o traz de volta.
+        readiness:
+          include: readinessState,db
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  pattern:
+    level: "%5p [${spring.application.name:},%X{correlationId:-}]"

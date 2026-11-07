@@ -1,0 +1,18 @@
+# Um só para todos os serviços: vale para todo Service com a etiqueta bidflow.io/metrics.
+# Cada pod atrás do Service vira um alvo separado.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: bidflow
+  namespace: bidflow
+spec:
+  selector:
+    matchLabels:
+      bidflow.io/metrics: "true"
+  # O valor da etiqueta "app" vira o "job" nas consultas
+  jobLabel: app
+  endpoints:
+    # O NOME da porta no Service, não o número
+    - port: http
+      path: /actuator/prometheus
+      interval: 15s

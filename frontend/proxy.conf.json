@@ -1,0 +1,27 @@
+{
+  "/api": {
+    "target": "http://api.local",
+    "secure": false,
+    "changeOrigin": true,
+    "logLevel": "debug"
+  },
+  "/auth": {
+    "target": "http://keycloak.local",
+    "secure": false,
+    "changeOrigin": true,
+    "headers": {
+      "Host": "keycloak.local"
+    },
+    "logLevel": "debug",
+    "pathRewrite": {
+      "^/auth": ""
+    }
+  },
+  "/ws": {
+    "target": "http://api.local",
+    "secure": false,
+    "changeOrigin": true,
+    "ws": true,
+    "logLevel": "debug"
+  }
+}

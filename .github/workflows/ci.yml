@@ -1,0 +1,420 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    # Testcontainers requires Docker (available on ubuntu-latest runners).
+    strategy:
+      matrix:
+        service: [api-gateway, config-server, auction-service, bid-service, payment-service]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Test ${{ matrix.service }}
+        working-directory: ${{ matrix.service }}
+        run: mvn -B test
+
+  notification-service:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Test notification-service
+        working-directory: notification-service
+        run: mvn -B test
+
+  frontend:
+    # Versão fixa: o ubuntu-latest passou a ser o 26.04, que o Playwright 1.60 ainda não suporta.
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm test -- --watch=false
+      - run: npm run build
+      - run: npx playwright install chromium --with-deps
+      - run: npm run e2e
+
+  # Ambiente principal: roda o mesmo script de deploy usado localmente, em um cluster Kind do zero.
+  kind-smoke:
+    # Versão fixa, para que uma imagem nova do runner não mude o Kind e o Helm sem aviso.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Hosts locais
+        run: echo "127.0.0.1 app.local api.local keycloak.local config.local conduktor.local k8s.local prometheus.local grafana.local" | sudo tee -a /etc/hosts
+      - name: Portas já ocupadas no runner
+        run: sudo ss -ltnp
+      - name: Deploy completo
+        run: ./scripts/linux-deploy/deploy-all.sh
+      - name: Smoke test
+        run: ./scripts/smoke-test.sh
+      - name: Os dados sobrevivem à recriação do pod do Postgres
+        run: |
+          count() { kubectl exec -n bidflow deployment/postgres -- psql -U keycloak -d auction -tAc 'select count(*) from auctions'; }
+          before="$(count)"
+          kubectl delete pod -n bidflow -l app=postgres
+          kubectl wait --for=condition=Ready pod -n bidflow -l app=postgres --timeout=120s
+          after="$(count)"
+          echo "leilões antes: $before, depois: $after"
+          [ "$before" -gt 0 ] && [ "$before" = "$after" ]
+      - name: Uma parada do Postgres não reinicia os serviços
+        run: |
+          pods() { kubectl get pods -n bidflow -l 'app in (auction-service,bid-service,payment-service,notification-service)' --sort-by=.metadata.name "$@"; }
+          restarts() { pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[0].restartCount}{"\n"}{end}'; }
+          before="$(restarts)"
+          kubectl scale deployment/postgres -n bidflow --replicas=0
+          kubectl wait --for=delete pod -n bidflow -l app=postgres --timeout=60s
+          sleep 75; pods
+          ready="$(pods -o jsonpath='{.items[*].status.containerStatuses[0].ready}')"
+          kubectl scale deployment/postgres -n bidflow --replicas=1
+          kubectl rollout status deployment/postgres -n bidflow --timeout=120s
+          [ "$(restarts)" = "$before" ] || { echo "O Kubernetes reiniciou serviços que não tinham defeito."; exit 1; }
+          # Sem o banco, nenhum pod deve receber requisições
+          [[ "$ready" != *true* ]] || { echo "Há pods recebendo requisições sem o banco."; exit 1; }
+          for d in auction-service bid-service payment-service notification-service; do kubectl rollout status "deployment/$d" -n bidflow --timeout=120s; done
+          [ "$(restarts)" = "$before" ]
+          ./scripts/smoke-test.sh
+      - name: Atualizar um serviço no cluster
+        run: |
+          ./scripts/linux-deploy/redeploy.sh bid-service
+          pwsh ./scripts/windows-deploy/redeploy.ps1 config-server
+          ./scripts/smoke-test.sh
+      - name: Uma mensagem inválida vai para a DLT e não trava os consumidores
+        run: |
+          kafka() { kubectl exec -i -n kafka kafka-cluster-broker-pool-0 -c kafka -- "$@" --bootstrap-server localhost:9092; }
+          echo '{isto não é json' | kafka bin/kafka-console-producer.sh --topic bidflow.bid.events
+          # Dois grupos leem esse tópico (auction-service e notification-service), então são duas cópias
+          kafka bin/kafka-console-consumer.sh --topic bidflow.bid.events.DLT --from-beginning --property print.headers=true --max-messages 2 --timeout-ms 60000 | tee dlt.txt
+          [ "$(grep -c '{isto não é json' dlt.txt)" -eq 2 ]
+          ./scripts/smoke-test.sh
+          # Os últimos eventos podem levar alguns segundos para chegar
+          for _ in $(seq 1 15); do
+            stuck="$(kafka bin/kafka-consumer-groups.sh --describe --all-groups | awk '$6 ~ /^[0-9]+$/ && $6 > 0')"
+            if [ -z "$stuck" ]; then echo "Nenhuma mensagem parada."; exit 0; fi
+            sleep 2
+          done
+          echo "Mensagens paradas:"; echo "$stuck"; exit 1
+      - name: Um evento repetido gera um só aviso
+        run: |
+          kafka() { kubectl exec -i -n kafka kafka-cluster-broker-pool-0 -c kafka -- "$@" --bootstrap-server localhost:9092; }
+          event='event-id:ci-1\tchave\t{"eventType":"AUCTION_ENDING_SOON","auctionId":"11111111-1111-1111-1111-111111111111","sellerId":"ci","title":"CI"}\n'
+          # O segundo evento tem outro id: quando ele é processado, a repetição já passou
+          other="${event/ci-1/ci-2}"; other="${other/\"sellerId\":\"ci\"/\"sellerId\":\"ci-fim\"}"
+          printf "$event$event$other" | kafka bin/kafka-console-producer.sh --topic bidflow.auction.events \
+            --property parse.headers=true --property parse.key=true
+          count() { kubectl exec -n bidflow deployment/postgres -- psql -U keycloak -d notification -tAc "select count(*) from user_notifications where user_id = '$1'"; }
+          for _ in $(seq 1 30); do [ "$(count ci-fim)" = 1 ] && break; sleep 1; done
+          echo "avisos do evento repetido: $(count ci), do seguinte: $(count ci-fim)"
+          [ "$(count ci)" = 1 ] && [ "$(count ci-fim)" = 1 ]
+      - name: Um evento com erro segura só os da mesma chave
+        run: |
+          sql() { kubectl exec -n bidflow deployment/postgres -- psql -U keycloak -d auction -v ON_ERROR_STOP=1 -qtAc "$1"; }
+          insert() { sql "insert into outbox_messages (id, topic, message_key, payload_type, payload, created_at) values (gen_random_uuid(), 'bidflow.auction.events', '$1', 'com.bidflow.auction.domain.events.AuctionEvent', '$2', now())"; }
+          published() { sql "select coalesce(string_agg(message_key, ',' order by published_at, position), '') from outbox_messages where message_key like 'ci-%' and published_at is not null"; }
+          wait_for() { for _ in $(seq 1 30); do [ "$(published)" = "$1" ] && break; sleep 1; done; echo "publicados: $(published)"; [ "$(published)" = "$1" ]; }
+          event='{"eventType":"AUCTION_STARTED","auctionId":"11111111-1111-1111-1111-111111111111"}'
+          insert ci-a '{com erro'
+          insert ci-a "$event"
+          insert ci-b "$event"
+          wait_for ci-b
+          sql "update outbox_messages set payload = '$event' where payload = '{com erro'"
+          wait_for ci-b,ci-a,ci-a
+      - name: Uma requisição pode ser seguida nos logs de todos os serviços
+        run: |
+          CORRELATION_ID=ci-rastreio ./scripts/smoke-test.sh
+          for service in auction-service bid-service payment-service notification-service; do
+            echo "== $service"
+            # Só conta o que chegou pelo Kafka ou saiu para ele, que é onde o id se perdia
+            kubectl logs -n bidflow -l "app=$service" --tail=-1 > log.txt
+            grep -E 'ci-rastreio.*(Received|Published) event' log.txt
+          done
+      - name: Um usuário não aceita lances no lugar do bid-service
+        run: |
+          login() { curl -fsS http://app.local/auth/realms/bidflow/protocol/openid-connect/token -d grant_type=password -d client_id=bidflow-web -d "username=$1" -d password=password | jq -er .access_token; }
+          api() { curl -fsS -H "Authorization: Bearer $1" -H 'Content-Type: application/json' "${@:3}" "http://app.local/api$2"; }
+          seller="$(login seller1)"; bidder="$(login bidder1)"; admin="$(login admin1)"
+          auction="$(api "$seller" /auctions -d '{"title":"CI","startingPrice":100,"minBidIncrement":10}' | jq -er .id)"
+          api "$seller" "/auctions/$auction/start" -X POST > /dev/null
+          for token in "$bidder" "$admin"; do
+            status="$(curl -s -o /dev/null -w '%{http_code}' "http://app.local/api/auctions/$auction/accept-bid" -H "Authorization: Bearer $token" \
+              -H 'X-Bidflow-Internal-Service: bid-service' -H 'Content-Type: application/json' -d '{"amount":900,"bidderId":"vitima"}')"
+            echo "lance forjado: $status"; [ "$status" = 403 ]
+          done
+          # O bid-service continua aceitando, inclusive o lance automático: 150 com teto de 300 responde a 200 com 210
+          api "$bidder" /bids -d "{\"auctionId\":\"$auction\",\"amount\":150,\"maxAmount\":300}" > /dev/null
+          api "$admin" /bids -d "{\"auctionId\":\"$auction\",\"amount\":200}" > /dev/null
+          price="$(api "$bidder" "/auctions/$auction" | jq .currentPrice)"
+          echo "preço: $price"; jq -en "$price == 210" > /dev/null
+      - name: De vários lances simultâneos, só um cabe
+        run: |
+          login() { curl -fsS http://app.local/auth/realms/bidflow/protocol/openid-connect/token -d grant_type=password -d client_id=bidflow-web -d "username=$1" -d password=password | jq -er .access_token; }
+          seller="$(login seller1)"; bidder="$(login bidder1)"
+          auction="$(curl -fsS http://app.local/api/auctions -H "Authorization: Bearer $seller" -H 'Content-Type: application/json' -d '{"title":"Corrida","startingPrice":100,"minBidIncrement":10}' | jq -er .id)"
+          curl -fsS -X POST "http://app.local/api/auctions/$auction/start" -H "Authorization: Bearer $seller" > /dev/null
+          # De 110 a 117: aceito o primeiro, o próximo precisaria ser de pelo menos 120
+          seq 110 117 | xargs -P 8 -I{} curl -s -o /dev/null -w '{} %{http_code}\n' http://app.local/api/bids \
+            -H "Authorization: Bearer $bidder" -H 'Content-Type: application/json' -d "{\"auctionId\":\"$auction\",\"amount\":{}}" | tee lances.txt
+          [ "$(grep -c ' 201$' lances.txt)" = 1 ] && [ "$(grep -c ' 409$' lances.txt)" = 7 ]
+      - name: A disputa entre dois valores máximos termina em quem paga mais
+        run: |
+          login() { curl -fsS http://app.local/auth/realms/bidflow/protocol/openid-connect/token -d grant_type=password -d client_id=bidflow-web -d "username=$1" -d password=password | jq -er .access_token; }
+          api() { curl -fsS -H "Authorization: Bearer $1" -H 'Content-Type: application/json' "${@:3}" "http://app.local/api$2"; }
+          seller="$(login seller1)"; bidder="$(login bidder1)"; admin="$(login admin1)"
+          auction="$(api "$seller" /auctions -d '{"title":"Disputa","startingPrice":100,"minBidIncrement":10}' | jq -er .id)"
+          api "$seller" "/auctions/$auction/start" -X POST > /dev/null
+          api "$bidder" /bids -d "{\"auctionId\":\"$auction\",\"amount\":110,\"maxAmount\":1500}" > /dev/null
+          winner="$(api "$admin" /bids -d "{\"auctionId\":\"$auction\",\"amount\":120,\"maxAmount\":2000}" | jq -er .bidderId)"
+          # De 10 em 10 seriam 141 lances. São 4: os dois acima e uma resposta de cada um
+          api "$bidder" "/bids?auctionId=$auction" | tee lances.json | jq -c '.content[] | [.amount, .autoGenerated]'
+          jq -e --arg winner "$winner" '.totalElements == 4 and .content[0].amount == 1510 and .content[0].bidderId == $winner' lances.json
+      - name: O limite de lances vale para as réplicas juntas, e o serviço funciona sem o Redis
+        run: |
+          login() { curl -fsS http://app.local/auth/realms/bidflow/protocol/openid-connect/token -d grant_type=password -d client_id=bidflow-web -d "username=$1" -d password=password | jq -er .access_token; }
+          seller="$(login seller1)"; bidder="$(login bidder1)"
+          auction="$(curl -fsS http://app.local/api/auctions -H "Authorization: Bearer $seller" -H 'Content-Type: application/json' -d '{"title":"Limite","startingPrice":100,"minBidIncrement":10}' | jq -er .id)"
+          curl -fsS -X POST "http://app.local/api/auctions/$auction/start" -H "Authorization: Bearer $seller" > /dev/null
+          kubectl exec -n bidflow deployment/redis -- redis-cli flushall
+          # Direto em cada pod, para saber que os dois recebem lances
+          mapfile -t pods < <(kubectl get pods -n bidflow -l app=bid-service --field-selector=status.phase=Running -o name)
+          printf '%s\n' "${pods[@]}"; [ "${#pods[@]}" = 2 ]
+          kubectl port-forward -n bidflow "${pods[0]}" 9001:8080 > /dev/null & forward_a=$!
+          kubectl port-forward -n bidflow "${pods[1]}" 9002:8080 > /dev/null & forward_b=$!
+          for port in 9001 9002; do curl -fsS --retry 10 --retry-connrefused --retry-delay 1 -o /dev/null "http://localhost:$port/actuator/health"; done
+          bid() { curl -s -o /dev/null -w '%{http_code}\n' "http://localhost:$1/bids" -H "Authorization: Bearer $bidder" -H 'Content-Type: application/json' -d "{\"auctionId\":\"$auction\",\"amount\":$2}"; }
+          for i in $(seq 1 20); do bid 9001 $((100 + i * 20)); bid 9002 $((110 + i * 20)); done | sort | uniq -c | tee limite.txt
+          # 40 lances com limite de 30 por minuto. Se cada pod contasse sozinho, os 40 passariam
+          grep -qE '^ *30 201$' limite.txt && grep -qE '^ *10 429$' limite.txt
+
+          restarts() { kubectl get pods -n bidflow -l app=bid-service -o jsonpath='{.items[*].status.containerStatuses[0].restartCount}'; }
+          before="$(restarts)"
+          kubectl scale deployment/redis -n bidflow --replicas=0
+          kubectl wait --for=delete pod -n bidflow -l app=redis --timeout=60s
+          status="$(bid 9001 2000)"; echo "sem o Redis: $status"; [ "$status" = 201 ]
+          sleep 45
+          kubectl rollout status deployment/bid-service -n bidflow --timeout=5s
+          [ "$(restarts)" = "$before" ]
+          kubectl scale deployment/redis -n bidflow --replicas=1
+          kubectl rollout status deployment/redis -n bidflow --timeout=60s
+          kill "$forward_a" "$forward_b"
+      - name: O aviso na tela chega por qualquer réplica, e o serviço funciona sem o Redis
+        run: |
+          mapfile -t pods < <(kubectl get pods -n bidflow -l app=notification-service --field-selector=status.phase=Running -o name)
+          printf '%s\n' "${pods[@]}"; [ "${#pods[@]}" = 2 ]
+          kubectl port-forward -n bidflow "${pods[0]}" 9001:8080 > /dev/null & forward_a=$!
+          kubectl port-forward -n bidflow "${pods[1]}" 9002:8080 > /dev/null & forward_b=$!
+          for port in 9001 9002; do curl -fsS --retry 10 --retry-connrefused --retry-delay 1 -o /dev/null "http://localhost:$port/actuator/health"; done
+          # O Redis parou no passo anterior, e cada réplica volta a ouvir o canal sozinha em até 30 s
+          wait_listeners() {
+            for _ in $(seq 1 30); do
+              listeners="$(kubectl exec -n bidflow deployment/redis -- redis-cli pubsub numsub notification-service:live | tail -1)"
+              [ "$listeners" = 2 ] && break; sleep 2
+            done
+            echo "réplicas ouvindo: $listeners"; [ "$listeners" = 2 ]
+          }
+          # listen_both: bidder1 conectado nos dois pods durante uma venda. Mostra quantos avisos de vitória cada pod entregou
+          listen_both() {
+            local a b
+            WS_URL=http://localhost:9001 ./scripts/ws-listen.sh bidder1 /user/queue/notifications 40 > a.txt & a=$!
+            WS_URL=http://localhost:9002 ./scripts/ws-listen.sh bidder1 /user/queue/notifications 40 > b.txt & b=$!
+            sleep 3; ./scripts/smoke-test.sh > smoke.txt || { cat smoke.txt; return 1; }
+            wait "$a" "$b"
+            wins_a="$(grep -o '"type":"AUCTION_WON"' a.txt | wc -l)"; wins_b="$(grep -o '"type":"AUCTION_WON"' b.txt | wc -l)"
+            echo "avisos de vitória: $wins_a em um pod, $wins_b no outro"
+          }
+          wait_listeners
+          listen_both; [ "$wins_a" = 1 ] && [ "$wins_b" = 1 ]
+
+          kubectl scale deployment/redis -n bidflow --replicas=0
+          kubectl wait --for=delete pod -n bidflow -l app=redis --timeout=60s
+          # Sem o Redis, só avisa o pod que leu o evento do Kafka
+          listen_both; [ "$((wins_a + wins_b))" = 1 ]
+          kubectl scale deployment/redis -n bidflow --replicas=1
+          kubectl rollout status deployment/redis -n bidflow --timeout=60s
+          wait_listeners
+          kill "$forward_a" "$forward_b"
+      - name: O encerramento automático informa quem venceu e com qual lance
+        run: |
+          login() { curl -fsS http://app.local/auth/realms/bidflow/protocol/openid-connect/token -d grant_type=password -d client_id=bidflow-web -d "username=$1" -d password=password | jq -er .access_token; }
+          api() { curl -fsS -H "Authorization: Bearer $1" -H 'Content-Type: application/json' "${@:3}" "http://app.local/api$2"; }
+          seller="$(login seller1)"; bidder="$(login bidder1)"
+          # Um lance nos últimos 30 s dá mais 30 s ao leilão
+          auction="$(api "$seller" /auctions -d "{\"title\":\"Prazo\",\"startingPrice\":100,\"minBidIncrement\":10,\"endsAt\":\"$(date -u -d '+15 seconds' +%FT%TZ)\"}" | jq -er .id)"
+          api "$seller" "/auctions/$auction/start" -X POST > /dev/null
+          bid="$(api "$bidder" /bids -d "{\"auctionId\":\"$auction\",\"amount\":150}" | jq -er .id)"
+          for _ in $(seq 1 30); do [ "$(api "$bidder" "/auctions/$auction" | jq -r .status)" = ENDED ] && break; sleep 2; done
+          api "$bidder" "/auctions/$auction" | jq -e --arg bid "$bid" '{status, winningBidId} | ., (.winningBidId == $bid)'
+          api "$bidder" /orders | jq -e --arg id "$auction" '.[] | select(.auctionId == $id) | {buyerUsername, amount} | ., (.buyerUsername == "bidder1")'
+      - name: Um lance sem resposta do leilão é terminado depois
+        run: |
+          sql() { kubectl exec -n bidflow deployment/postgres -- psql -U keycloak -d "$1" -qtAc "$2"; }
+          login() { curl -fsS http://app.local/auth/realms/bidflow/protocol/openid-connect/token -d grant_type=password -d client_id=bidflow-web -d "username=$1" -d password=password | jq -er .access_token; }
+          api() { curl -fsS -H "Authorization: Bearer $1" -H 'Content-Type: application/json' "${@:3}" "http://app.local/api$2"; }
+          seller="$(login seller1)"; bidder="$(login bidder1)"
+          auction="$(api "$seller" /auctions -d '{"title":"Saga","startingPrice":100,"minBidIncrement":10}' | jq -er .id)"
+          api "$seller" "/auctions/$auction/start" -X POST > /dev/null
+          # Outra transação segura a linha do leilão por 15 s: ele ainda pode ser lido, mas o aceite espera e estoura o tempo
+          sql auction "begin; select 1 from auctions where id = '$auction' for update; select pg_sleep(15); commit" > /dev/null & lock=$!
+          sleep 2
+          bid="$(api "$bidder" /bids -d "{\"auctionId\":\"$auction\",\"amount\":150}")"
+          echo "$bid"; jq -e '.status == "PENDING"' <<< "$bid" > /dev/null
+          id="$(jq -er .id <<< "$bid")"
+          status() { sql bid "select status from bids where id = '$id'"; }
+          for _ in $(seq 1 40); do [ "$(status)" = ACCEPTED ] && break; sleep 1; done
+          wait "$lock"
+          price="$(api "$bidder" "/auctions/$auction" | jq .currentPrice)"
+          accepted="$(sql auction "select count(*) from accepted_bids where auction_id = '$auction'")"
+          events="$(sql bid "select count(*) from outbox_messages where message_key = '$auction'")"
+          echo "lance: $(status), preço: $price, aceites: $accepted, eventos: $events"
+          [ "$(status)" = ACCEPTED ] && jq -en "$price == 150" > /dev/null && [ "$accepted" = 1 ] && [ "$events" = 1 ]
+      - name: Um pagamento recusado avisa os outros serviços, e cliques repetidos cobram uma vez
+        run: |
+          sql() { kubectl exec -n bidflow deployment/postgres -- psql -U keycloak -d payment -qtAc "$1"; }
+          login() { curl -fsS http://app.local/auth/realms/bidflow/protocol/openid-connect/token -d grant_type=password -d client_id=bidflow-web -d "username=$1" -d password=password | jq -er .access_token; }
+          api() { curl -fsS -H "Authorization: Bearer $1" -H 'Content-Type: application/json' "${@:3}" "http://app.local/api$2"; }
+          # O gateway de pagamento falso passa a recusar valores terminados em ,99
+          kubectl set env -n bidflow deployment/payment-service BIDFLOW_PAYMENT_STUB_SIMULATE_FAILURES=true
+          kubectl rollout status -n bidflow deployment/payment-service --timeout=300s
+          seller="$(login seller1)"; bidder="$(login bidder1)"
+          # order <valor do lance>: vende um item, espera o pagamento existir e mostra o id do pedido
+          order() {
+            local auction order
+            auction="$(api "$seller" /auctions -d '{"title":"Pagamento","startingPrice":100,"minBidIncrement":10}' | jq -er .id)"
+            api "$seller" "/auctions/$auction/start" -X POST > /dev/null
+            api "$bidder" /bids -d "{\"auctionId\":\"$auction\",\"amount\":$1}" > /dev/null
+            api "$seller" "/auctions/$auction/end" -X POST > /dev/null
+            order="$(api "$bidder" /orders | jq -er --arg id "$auction" '.[] | select(.auctionId == $id) | .id')"
+            for _ in $(seq 1 30); do api "$bidder" "/payments/by-order/$order" > /dev/null 2>&1 && break; sleep 1; done
+            echo "$order"
+          }
+          pay() { curl -s -o /dev/null -w '%{http_code}\n' -X POST -H "Authorization: Bearer $bidder" "http://app.local/api/payments/by-order/$1/confirm"; }
+          published() { sql "select string_agg(payload::json ->> 'eventType', ',' order by position) from outbox_messages where message_key = '$1' and published_at is not null"; }
+
+          declined="$(order 150.99)"
+          status="$(pay "$declined")"; echo "pagamento recusado: $status"; [ "$status" = 402 ]
+          for _ in $(seq 1 15); do [ "$(published "$declined")" = PAYMENT_FAILED ] && break; sleep 1; done
+          echo "publicados: $(published "$declined")"; [ "$(published "$declined")" = PAYMENT_FAILED ]
+
+          accepted="$(order 150)"
+          export -f pay; export bidder accepted
+          seq 1 6 | xargs -P 6 -I{} bash -c 'pay "$accepted"' | sort | uniq -c
+          for _ in $(seq 1 15); do [ -n "$(published "$accepted")" ] && break; sleep 1; done
+          echo "publicados: $(published "$accepted")"; [ "$(published "$accepted")" = PAYMENT_COMPLETED ]
+      - name: Cada usuário só vê o que é dele
+        run: |
+          login() { curl -fsS http://app.local/auth/realms/bidflow/protocol/openid-connect/token -d grant_type=password -d client_id=bidflow-web -d "username=$1" -d password=password | jq -er .access_token; }
+          api() { curl -fsS -H "Authorization: Bearer $1" -H 'Content-Type: application/json' "${@:3}" "http://app.local/api$2"; }
+          seller="$(login seller1)"; bidder="$(login bidder1)"; admin="$(login admin1)"
+          # admin1 compra de seller1, e bidder1 tenta abrir o pedido
+          auction="$(api "$seller" /auctions -d '{"title":"Privado","startingPrice":100,"minBidIncrement":10}' | jq -er .id)"
+          api "$seller" "/auctions/$auction/start" -X POST > /dev/null
+          api "$admin" /bids -d "{\"auctionId\":\"$auction\",\"amount\":150}" > /dev/null
+          api "$seller" "/auctions/$auction/end" -X POST > /dev/null
+          order="$(api "$admin" /orders | jq -er --arg id "$auction" '.[] | select(.auctionId == $id) | .id')"
+          for who in "$admin 200" "$seller 200" "$bidder 403"; do
+            read -r token expected <<< "$who"
+            status="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "http://app.local/api/orders/$order")"
+            echo "pedido: $status (esperado $expected)"; [ "$status" = "$expected" ]
+          done
+          # WebSocket: bidder1 recebe os próprios avisos e não consegue assinar os de outros
+          for destination in /topic/users.vitima '/topic/**'; do
+            if ./scripts/ws-listen.sh bidder1 "$destination" 10 > ws.txt; then echo "assinou $destination"; exit 1; fi
+            grep 'O servidor encerrou a conexão' ws.txt
+          done
+          ./scripts/ws-listen.sh bidder1 /user/queue/notifications 40 > ws.txt & listener=$!
+          sleep 3; ./scripts/smoke-test.sh; wait "$listener"
+          grep -o '"type":"AUCTION_WON"' ws.txt
+          emails="$(kubectl exec -n bidflow deployment/postgres -- psql -U keycloak -d bid -tAc "select count(*) from outbox_messages where payload like '%@%'")"
+          echo "eventos de lance com e-mail: $emails"; [ "$emails" = 0 ]
+      - name: Sintaxe do deploy-all.ps1
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/scripts/windows-deploy/deploy-all.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors) { $errors; exit 1 }
+      - name: O Prometheus lê todos os pods, e um consumidor travado gera um alerta
+        run: |
+          ./k8s/monitoring/deploy.sh
+          query() { curl -fsS http://prometheus.local/api/v1/query --data-urlencode "query=$1"; }
+          value() { query "$1" | jq -r '.data.result[0].value[1] // "0"'; }
+          # wait_for <consulta> <resultado> <tentativas de 5 s>
+          wait_for() {
+            local current
+            for _ in $(seq 1 "$3"); do current="$(value "$1" || true)"; [ "$current" = "$2" ] && break; sleep 5; done
+            echo "$1 = $current (esperado $2)"; [ "$current" = "$2" ]
+          }
+          # Cinco serviços, dois deles com duas réplicas
+          wait_for 'count(up{namespace="bidflow"} == 1)' 7 36
+          wait_for 'count(up{namespace="kafka"} == 1)' 1 36
+          # Fora do cluster, as métricas não aparecem
+          for url in http://api.local/actuator/prometheus http://app.local/api/auctions/actuator/prometheus http://app.local/api/actuator/prometheus; do
+            status="$(curl -s -o /dev/null -w '%{http_code}' "$url")"; echo "$url: $status"; [ "$status" != 200 ]
+          done
+
+          # O notification-service não consegue gravar por 3 minutos, enquanto os lances continuam chegando
+          kubectl exec -n bidflow deployment/postgres -- psql -U keycloak -d notification -qc \
+            'begin; lock table kafka_processed_messages in access exclusive mode; select pg_sleep(180); commit' > /dev/null & lock=$!
+          login() { curl -fsS http://app.local/auth/realms/bidflow/protocol/openid-connect/token -d grant_type=password -d client_id=bidflow-web -d "username=$1" -d password=password | jq -er .access_token; }
+          api() { curl -fsS -H "Authorization: Bearer $1" -H 'Content-Type: application/json' "${@:3}" "http://app.local/api$2"; }
+          seller="$(login seller1)"; bidder="$(login bidder1)"
+          auction="$(api "$seller" /auctions -d '{"title":"Atraso","startingPrice":100,"minBidIncrement":10}' | jq -er .id)"
+          api "$seller" "/auctions/$auction/start" -X POST > /dev/null
+          for i in $(seq 1 12); do api "$bidder" /bids -d "{\"auctionId\":\"$auction\",\"amount\":$((100 + i * 20))}" > /dev/null; done
+          alert='count(ALERTS{alertname="ConsumidorKafkaAtrasado",alertstate="firing",consumergroup="notification-service-bids"})'
+          wait_for "$alert" 1 32
+          query 'sum by (consumergroup, topic) (kafka_consumergroup_lag{topic=~"bidflow.*"}) > 0' | jq -c '.data.result[] | [.metric.consumergroup, .metric.topic, .value[1]]'
+          wait "$lock"
+          wait_for "$alert" 0 24
+
+          # O painel existe, e todas as consultas dele têm dados
+          curl -fsS -u admin:prom-operator http://grafana.local/api/dashboards/uid/bidflow | jq -er .dashboard.title
+          jq -r '.panels[].targets[].expr' k8s/monitoring/dashboards/bidflow.json | while read -r expr; do
+            series="$(query "$expr" | jq '.data.result | length')"; echo "$series séries: $expr"; [ "$series" -gt 0 ]
+          done
+      - name: Consumidores Kafka
+        if: always()
+        run: kubectl exec -n kafka kafka-cluster-broker-pool-0 -- bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --all-groups
+      - name: Diagnóstico
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide
+          kubectl get kafka,kafkatopic -n kafka -o wide
+          kubectl get events -A --sort-by=.lastTimestamp | tail -60
+          kubectl describe nodes | tail -40
+          for d in keycloak config-server api-gateway auction-service bid-service payment-service notification-service; do
+            echo "===== $d"; kubectl logs -n bidflow "deployment/$d" --tail=60 || true
+          done
+
+  # Ambiente alternativo: sobe o docker-compose.yml inteiro e percorre leilão, lance e pagamento.
+  compose-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose --profile apps up -d --build --wait
+      - run: BASE_URL=http://localhost:4200 ./scripts/smoke-test.sh
+      - name: Logs
+        if: failure()
+        run: docker compose --profile apps logs --tail=200

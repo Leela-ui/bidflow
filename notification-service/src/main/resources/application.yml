@@ -1,0 +1,105 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: notification-service
+
+  config:
+    import: optional:configserver:${CONFIG_SERVER_URL:http://config-server:8888}
+
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/notification}
+    username: ${SPRING_DATASOURCE_USERNAME:notification}
+    password: ${SPRING_DATASOURCE_PASSWORD:notification-password}
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+
+  flyway:
+    enabled: true
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:kafka-cluster-kafka-bootstrap.kafka.svc:9092}
+    producer:
+      acks: all
+      properties:
+        enable.idempotence: true
+        max.in.flight.requests.per.connection: 5
+
+  data:
+    redis:
+      host: ${REDIS_HOST:redis}
+      # Sem ${REDIS_PORT}: por existir um Service "redis", o Kubernetes cria essa variável em cada pod, com "tcp://IP:6379"
+      port: 6379
+      connect-timeout: 500ms
+      timeout: 500ms
+      repositories:
+        enabled: false
+
+  mail:
+    host: ${SPRING_MAIL_HOST:localhost}
+    port: ${SPRING_MAIL_PORT:1025}
+    properties:
+      mail.smtp.auth: false
+      mail.smtp.starttls.enable: false
+
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: ${KEYCLOAK_ISSUER_URI:http://keycloak.local/realms/bidflow}
+          jwk-set-uri: ${KEYCLOAK_JWK_SET_URI:http://keycloak:8080/realms/bidflow/protocol/openid-connect/certs}
+
+bidflow:
+  kafka:
+    topics:
+      bid-events: bidflow.bid.events
+      auction-events: bidflow.auction.events
+    listener:
+      retry-interval-ms: 1000
+      max-retries: 5
+    dlt:
+      suffix: .DLT
+  notification:
+    mail:
+      enabled: ${BIDFLOW_MAIL_ENABLED:true}
+      from: noreply@bidflow.local
+    emails-by-username:
+      seller1: seller1@bidflow.com
+      bidder1: bidder1@bidflow.com
+      admin1: admin1@bidflow.com
+
+management:
+  endpoint:
+    health:
+      # Cria /actuator/health/liveness e /actuator/health/readiness
+      probes:
+        enabled: true
+      group:
+        # Sem o banco, o pod não recebe requisições. A liveness não olha o banco, porque reiniciar o pod não o traz de volta.
+        readiness:
+          include: readinessState,db
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  metrics:
+    tags:
+      application: ${spring.application.name}
+  health:
+    mail:
+      enabled: false
+    # Sem o Redis, cada réplica ainda avisa quem está conectado nela
+    redis:
+      enabled: false
+
+app:
+  email:
+    enabled: false
+
+logging:
+  pattern:
+    level: "%5p [${spring.application.name:},%X{correlationId:-}]"

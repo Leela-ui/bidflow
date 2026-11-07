@@ -1,0 +1,86 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: auction-service
+
+  config:
+    import: optional:configserver:${CONFIG_SERVER_URL:http://config-server:8888}
+
+  datasource:
+    url: jdbc:postgresql://${BIDFLOW_DB_HOST:postgres}:${BIDFLOW_DB_PORT:5432}/${BIDFLOW_DB_NAME:auction}
+    username: ${BIDFLOW_DB_USER:auction}
+    password: ${BIDFLOW_DB_PASSWORD:auction-password}
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:kafka-cluster-kafka-bootstrap.kafka.svc:9092}
+    producer:
+      acks: all
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      properties:
+        enable.idempotence: true
+        max.in.flight.requests.per.connection: 5
+        spring.json.add.type.headers: false
+
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: ${KEYCLOAK_ISSUER_URI:http://keycloak.local/realms/bidflow}
+          jwk-set-uri: ${KEYCLOAK_JWK_SET_URI:http://keycloak:8080/realms/bidflow/protocol/openid-connect/certs}
+
+bidflow:
+  auction:
+    expiry-check-ms: 5000
+    anti-snipe:
+      window-seconds: 30
+      extend-seconds: 30
+  kafka:
+    topics:
+      auction-events: bidflow.auction.events
+      bid-events: bidflow.bid.events
+      payment-events: bidflow.payment.events
+    listener:
+      retry-interval-ms: 1000
+      max-retries: 5
+    dlt:
+      suffix: .DLT
+  outbox:
+    poll-interval-ms: 2000
+    send-timeout-ms: 10000
+
+management:
+  endpoint:
+    health:
+      # Cria /actuator/health/liveness e /actuator/health/readiness
+      probes:
+        enabled: true
+      group:
+        # Sem o banco, o pod não recebe requisições. A liveness não olha o banco, porque reiniciar o pod não o traz de volta.
+        readiness:
+          include: readinessState,db
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  metrics:
+    tags:
+      application: ${spring.application.name}
+  tracing:
+    sampling:
+      probability: 1.0
+
+logging:
+  pattern:
+    level: "%5p [${spring.application.name:},%X{correlationId:-}]"

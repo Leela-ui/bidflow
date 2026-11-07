@@ -1,0 +1,43 @@
+spring:
+  cloud:
+    config:
+      enabled: false
+  config:
+    import: ""
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: http://integration.test/realms/bidflow
+          jwk-set-uri: http://integration.test/realms/bidflow/protocol/openid-connect/certs
+      client:
+        registration:
+          bid-service:
+            client-secret: segredo-de-teste
+  # Ninguém escuta nesta porta: estes testes rodam como em um dia em que o Redis caiu
+  data:
+    redis:
+      host: localhost
+      port: 1
+  jpa:
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true
+
+bidflow:
+  bid:
+    rate-limit:
+      max-requests: 100
+      window-seconds: 60
+    recovery-interval-ms: 3600000
+  outbox:
+    poll-interval-ms: 3600000
+
+logging:
+  level:
+    root: WARN
+    com.bidflow: INFO
